@@ -97,7 +97,7 @@ jobs:
             const fs = require('fs');
             const os = require('os');
             const path = require('path');
-            const { spawnSync } = require('child_process');
+            const { spawn } = require('child_process');
 
             const owner = context.repo.owner;
             const repo = context.repo.repo;
@@ -116,32 +116,61 @@ jobs:
               return match ? match[1].trim() : '';
             }
 
-            function runCmd(cmd, args, cwd) {
-              const res = spawnSync(cmd, args, { cwd, stdio: 'inherit', env: process.env });
-              if (res.error) {
-                core.error(`Failed to execute ${cmd}: ${res.error.message}`);
-              }
-              return res;
+            // Use async spawn instead of spawnSync so the Node event loop stays
+            // responsive and HTTP keep-alive sockets do not go stale during long runs.
+            function runCmd(cmd, args, cwd, stdio = 'inherit') {
+              return new Promise((resolve) => {
+                const child = spawn(cmd, args, { cwd, stdio, env: process.env });
+                child.on('error', (err) => {
+                  core.error(`Failed to execute ${cmd}: ${err.message}`);
+                  resolve({ status: 1, error: err });
+                });
+                child.on('close', (code, signal) => {
+                  resolve({ status: code, signal });
+                });
+              });
             }
 
-            function resetCacheToRemote() {
-              spawnSync('git', ['rebase', '--abort'], { cwd: cacheDir, stdio: 'ignore' });
-              runCmd('git', ['fetch', 'origin', 'cache'], cacheDir);
-              runCmd('git', ['reset', '--hard', 'origin/cache'], cacheDir);
+            async function withRetry(label, fn, maxAttempts = 3) {
+              let lastErr;
+              for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                try {
+                  return await fn();
+                } catch (err) {
+                  lastErr = err;
+                  const status = err && typeof err.status === 'number' ? err.status : 0;
+                  const retryable = status === 0 || status >= 500 || status === 429 || /fetch failed/i.test(err?.message || '');
+                  if (!retryable || attempt === maxAttempts) {
+                    throw err;
+                  }
+                  const delayMs = 1000 * attempt;
+                  core.warning(`${label} failed (attempt ${attempt}/${maxAttempts}): ${err.message}; retrying in ${delayMs}ms...`);
+                  await new Promise(r => setTimeout(r, delayMs));
+                }
+              }
+              throw lastErr;
+            }
+
+            async function resetCacheToRemote() {
+              await runCmd('git', ['rebase', '--abort'], cacheDir, 'ignore');
+              await runCmd('git', ['fetch', 'origin', 'cache'], cacheDir);
+              await runCmd('git', ['reset', '--hard', 'origin/cache'], cacheDir);
               const paths = ['output', 'transcripts'].filter(p => fs.existsSync(path.join(cacheDir, p)));
               if (paths.length > 0) {
-                runCmd('git', ['clean', '-fd', '--', ...paths], cacheDir);
+                await runCmd('git', ['clean', '-fd', '--', ...paths], cacheDir);
               }
             }
 
             async function removeApprovedLabel(issueNumber) {
               try {
-                await github.rest.issues.removeLabel({
-                  owner,
-                  repo,
-                  issue_number: issueNumber,
-                  name: 'approved'
-                });
+                await withRetry(`removeLabel #${issueNumber}`, () =>
+                  github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    name: 'approved'
+                  })
+                );
               } catch (err) {
                 if (err.status !== 404) {
                   core.warning(`Could not remove 'approved' label from issue #${issueNumber}: ${err.message}`);
@@ -152,19 +181,25 @@ jobs:
             async function markIssueFailed(issueNumber, selector, reason) {
               core.error(`Issue #${issueNumber} (${selector}) failed: ${reason}`);
               const commentBody = `❌ **Amendment Workflow Failed**\n\nThe amendment workflow encountered an error while processing session selector \`${selector}\`.\n\n**Reason:** ${reason}\n\nThe \`approved\` label has been removed; re-apply it once ready to retry.\n\n[View Workflow Error Logs](${runUrl})`;
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: issueNumber,
-                body: commentBody
-              });
+              try {
+                await withRetry(`createComment(failure) #${issueNumber}`, () =>
+                  github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    body: commentBody
+                  })
+                );
+              } catch (err) {
+                core.warning(`Could not post failure comment on issue #${issueNumber}: ${err.message}`);
+              }
               await removeApprovedLabel(issueNumber);
             }
 
             // Configure git in the cache checkout once before the loop
-            runCmd('git', ['config', 'user.name', 'github-actions[bot]'], cacheDir);
-            runCmd('git', ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'], cacheDir);
-            runCmd('git', ['remote', 'set-url', 'origin', `https://x-access-token:${process.env.GITHUB_TOKEN}@github.com/${owner}/${repo}.git`], cacheDir);
+            await runCmd('git', ['config', 'user.name', 'github-actions[bot]'], cacheDir);
+            await runCmd('git', ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'], cacheDir);
+            await runCmd('git', ['remote', 'set-url', 'origin', `https://x-access-token:${process.env.GITHUB_TOKEN}@github.com/${owner}/${repo}.git`], cacheDir);
 
             const attempted = new Set();
             const succeeded = [];
@@ -172,143 +207,157 @@ jobs:
 
             // Drain all open approved issues in a loop so that back-to-back approvals
             // (or approvals added while an earlier issue is being processed) are never dropped.
-            while (true) {
-              const openIssues = await github.paginate(github.rest.issues.listForRepo, {
-                owner,
-                repo,
-                state: 'open',
-                labels: 'approved',
-                sort: 'created',
-                direction: 'asc',
-                per_page: 100
-              });
-              const pending = openIssues.filter(i => !i.pull_request && !attempted.has(i.number));
-              if (pending.length === 0) {
-                break;
-              }
-
-              for (const issue of pending) {
-                attempted.add(issue.number);
-                core.startGroup(`Issue #${issue.number}: ${issue.title}`);
-                try {
-                  const selector = getSectionContent(issue.body, 'Session Selector');
-                  const comments = getSectionContent(issue.body, 'Correction Details');
-
-                  if (!selector) {
-                    const reason = 'Could not parse Session Selector from issue body';
-                    await markIssueFailed(issue.number, 'unknown', reason);
-                    failed.push({ number: issue.number, selector: 'unknown', reason });
-                    continue;
-                  }
-
-                  if (!selectorRegex.test(selector)) {
-                    const reason = `Invalid Session Selector format "${selector}". Expected NUMBER:GROUP or YYYY-MM-DD:GROUP`;
-                    await markIssueFailed(issue.number, selector, reason);
-                    failed.push({ number: issue.number, selector, reason });
-                    continue;
-                  }
-
-                  if (!comments) {
-                    const reason = 'Could not parse Correction Details from issue body';
-                    await markIssueFailed(issue.number, selector, reason);
-                    failed.push({ number: issue.number, selector, reason });
-                    continue;
-                  }
-
-                  const expectedTitle = `[Amendment] ${selector}`;
-                  if (issue.title !== expectedTitle) {
-                    await github.rest.issues.update({
-                      owner,
-                      repo,
-                      issue_number: issue.number,
-                      title: expectedTitle
-                    });
-                  }
-
-                  const startComment = `⏳ **Amendment Workflow Started**\n\nProcessing amendments for session selector \`${selector}\`...\n\n[View Workflow Run Progress](${runUrl})`;
-                  await github.rest.issues.createComment({
+            try {
+              while (true) {
+                const openIssues = await withRetry('listForRepo', () =>
+                  github.paginate(github.rest.issues.listForRepo, {
                     owner,
                     repo,
-                    issue_number: issue.number,
-                    body: startComment
-                  });
+                    state: 'open',
+                    labels: 'approved',
+                    sort: 'created',
+                    direction: 'asc',
+                    per_page: 100
+                  })
+                );
+                const pending = openIssues.filter(i => !i.pull_request && !attempted.has(i.number));
+                if (pending.length === 0) {
+                  break;
+                }
 
-                  const tempDir = fs.mkdtempSync(path.join(runnerTemp, `amend-comments-${issue.number}-`));
-                  const commentsPath = path.join(tempDir, 'comments.txt');
-                  fs.writeFileSync(commentsPath, comments, 'utf-8');
-                  core.info(`Parsed selector: ${selector}`);
-                  core.info(`Saved comments to: ${commentsPath}`);
+                for (const issue of pending) {
+                  attempted.add(issue.number);
+                  core.startGroup(`Issue #${issue.number}: ${issue.title}`);
+                  let selector = 'unknown';
+                  try {
+                    selector = getSectionContent(issue.body, 'Session Selector');
+                    const comments = getSectionContent(issue.body, 'Correction Details');
 
-                  const amendResult = runCmd(
-                    'node',
-                    ['src/index.js', '-v', '--amend', selector, '--comments', commentsPath, ...extraFlags],
-                    autoMinutesDir
-                  );
-                  if (amendResult.status !== 0) {
-                    resetCacheToRemote();
-                    const reason = `auto-minutes --amend exited with code ${amendResult.status ?? 'null'}`;
-                    await markIssueFailed(issue.number, selector, reason);
-                    failed.push({ number: issue.number, selector, reason });
-                    continue;
-                  }
+                    if (!selector) {
+                      const reason = 'Could not parse Session Selector from issue body';
+                      await markIssueFailed(issue.number, 'unknown', reason);
+                      failed.push({ number: issue.number, selector: 'unknown', reason });
+                      continue;
+                    }
 
-                  const trackedPaths = ['output', 'transcripts'].filter(p => fs.existsSync(path.join(cacheDir, p)));
-                  if (trackedPaths.length > 0) {
-                    runCmd('git', ['add', '-A', '--', ...trackedPaths], cacheDir);
-                  }
-
-                  const diffCheck = spawnSync('git', ['diff', '--cached', '--quiet'], { cwd: cacheDir });
-                  if (diffCheck.status === 0) {
-                    core.info(`No markdown changes to commit for issue #${issue.number}`);
-                  } else {
-                    const utcNow = new Date().toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
-                    const commitMsg = `auto-minutes: apply amendment from issue #${issue.number} (${utcNow})`;
-                    const commitRes = runCmd('git', ['commit', '-m', commitMsg], cacheDir);
-                    if (commitRes.status !== 0) {
-                      resetCacheToRemote();
-                      const reason = `git commit failed with code ${commitRes.status ?? 'null'}`;
+                    if (!selectorRegex.test(selector)) {
+                      const reason = `Invalid Session Selector format "${selector}". Expected NUMBER:GROUP or YYYY-MM-DD:GROUP`;
                       await markIssueFailed(issue.number, selector, reason);
                       failed.push({ number: issue.number, selector, reason });
                       continue;
                     }
 
-                    let pushed = false;
-                    let pushError = '';
-                    for (let attempt = 1; attempt <= 3; attempt++) {
-                      const pullRes = runCmd('git', ['pull', '--rebase', 'origin', 'cache'], cacheDir);
-                      if (pullRes.status !== 0) {
-                        pushError = `git pull --rebase origin cache failed with code ${pullRes.status ?? 'null'}`;
-                        break;
-                      }
-                      const pushRes = runCmd('git', ['push', 'origin', 'HEAD:cache'], cacheDir);
-                      if (pushRes.status === 0) {
-                        pushed = true;
-                        break;
-                      }
-                      pushError = `git push origin HEAD:cache failed with code ${pushRes.status ?? 'null'}`;
-                      core.warning(`Push attempt ${attempt}/3 failed; retrying...`);
-                    }
-
-                    if (!pushed) {
-                      resetCacheToRemote();
-                      await markIssueFailed(issue.number, selector, pushError);
-                      failed.push({ number: issue.number, selector, reason: pushError });
+                    if (!comments) {
+                      const reason = 'Could not parse Correction Details from issue body';
+                      await markIssueFailed(issue.number, selector, reason);
+                      failed.push({ number: issue.number, selector, reason });
                       continue;
                     }
-                  }
 
-                  succeeded.push({ number: issue.number, selector });
-                } finally {
-                  core.endGroup();
+                    const expectedTitle = `[Amendment] ${selector}`;
+                    if (issue.title !== expectedTitle) {
+                      await withRetry(`updateTitle #${issue.number}`, () =>
+                        github.rest.issues.update({
+                          owner,
+                          repo,
+                          issue_number: issue.number,
+                          title: expectedTitle
+                        })
+                      );
+                    }
+
+                    const startComment = `⏳ **Amendment Workflow Started**\n\nProcessing amendments for session selector \`${selector}\`...\n\n[View Workflow Run Progress](${runUrl})`;
+                    await withRetry(`createComment(start) #${issue.number}`, () =>
+                      github.rest.issues.createComment({
+                        owner,
+                        repo,
+                        issue_number: issue.number,
+                        body: startComment
+                      })
+                    );
+
+                    const tempDir = fs.mkdtempSync(path.join(runnerTemp, `amend-comments-${issue.number}-`));
+                    const commentsPath = path.join(tempDir, 'comments.txt');
+                    fs.writeFileSync(commentsPath, comments, 'utf-8');
+                    core.info(`Parsed selector: ${selector}`);
+                    core.info(`Saved comments to: ${commentsPath}`);
+
+                    const amendResult = await runCmd(
+                      'node',
+                      ['src/index.js', '-v', '--amend', selector, '--comments', commentsPath, ...extraFlags],
+                      autoMinutesDir
+                    );
+                    if (amendResult.status !== 0) {
+                      await resetCacheToRemote();
+                      const reason = `auto-minutes --amend exited with code ${amendResult.status ?? 'null'}`;
+                      await markIssueFailed(issue.number, selector, reason);
+                      failed.push({ number: issue.number, selector, reason });
+                      continue;
+                    }
+
+                    const trackedPaths = ['output', 'transcripts'].filter(p => fs.existsSync(path.join(cacheDir, p)));
+                    if (trackedPaths.length > 0) {
+                      await runCmd('git', ['add', '-A', '--', ...trackedPaths], cacheDir);
+                    }
+
+                    const diffCheck = await runCmd('git', ['diff', '--cached', '--quiet'], cacheDir, 'ignore');
+                    if (diffCheck.status === 0) {
+                      core.info(`No markdown changes to commit for issue #${issue.number}`);
+                    } else {
+                      const utcNow = new Date().toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+                      const commitMsg = `auto-minutes: apply amendment from issue #${issue.number} (${utcNow})`;
+                      const commitRes = await runCmd('git', ['commit', '-m', commitMsg], cacheDir);
+                      if (commitRes.status !== 0) {
+                        await resetCacheToRemote();
+                        const reason = `git commit failed with code ${commitRes.status ?? 'null'}`;
+                        await markIssueFailed(issue.number, selector, reason);
+                        failed.push({ number: issue.number, selector, reason });
+                        continue;
+                      }
+
+                      let pushed = false;
+                      let pushError = '';
+                      for (let attempt = 1; attempt <= 3; attempt++) {
+                        const pullRes = await runCmd('git', ['pull', '--rebase', 'origin', 'cache'], cacheDir);
+                        if (pullRes.status !== 0) {
+                          pushError = `git pull --rebase origin cache failed with code ${pullRes.status ?? 'null'}`;
+                          break;
+                        }
+                        const pushRes = await runCmd('git', ['push', 'origin', 'HEAD:cache'], cacheDir);
+                        if (pushRes.status === 0) {
+                          pushed = true;
+                          break;
+                        }
+                        pushError = `git push origin HEAD:cache failed with code ${pushRes.status ?? 'null'}`;
+                        core.warning(`Push attempt ${attempt}/3 failed; retrying...`);
+                      }
+
+                      if (!pushed) {
+                        await resetCacheToRemote();
+                        await markIssueFailed(issue.number, selector, pushError);
+                        failed.push({ number: issue.number, selector, reason: pushError });
+                        continue;
+                      }
+                    }
+
+                    succeeded.push({ number: issue.number, selector });
+                  } catch (err) {
+                    await resetCacheToRemote();
+                    const reason = err?.message || String(err);
+                    await markIssueFailed(issue.number, selector || 'unknown', reason);
+                    failed.push({ number: issue.number, selector: selector || 'unknown', reason });
+                  } finally {
+                    core.endGroup();
+                  }
                 }
               }
+            } finally {
+              core.setOutput('has_succeeded', succeeded.length > 0 ? 'true' : 'false');
+              core.setOutput('has_failed', failed.length > 0 ? 'true' : 'false');
+              core.setOutput('succeeded_json', JSON.stringify(succeeded));
+              core.setOutput('failed_json', JSON.stringify(failed));
+              core.info(`Finished processing issues: ${succeeded.length} succeeded, ${failed.length} failed.`);
             }
-
-            core.setOutput('has_succeeded', succeeded.length > 0 ? 'true' : 'false');
-            core.setOutput('has_failed', failed.length > 0 ? 'true' : 'false');
-            core.setOutput('succeeded_json', JSON.stringify(succeeded));
-            core.setOutput('failed_json', JSON.stringify(failed));
-            core.info(`Finished processing issues: ${succeeded.length} succeeded, ${failed.length} failed.`);
 
       - name: Generate the MD files
         if: steps.find.outputs.has_issues == 'true' && steps.process.outputs.has_succeeded == 'true'
