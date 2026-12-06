@@ -4,6 +4,7 @@ on:
   issues:
     types:
       - labeled
+  workflow_dispatch:
 
 env:
   IGNORE_FAILURES_FLAG: ${{ vars.IGNORE_FAILURES_FLAG }}
@@ -19,96 +20,49 @@ permissions:
 
 jobs:
   amend-and-deploy:
-    if: github.event.label.name == 'approved'
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'approved'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Parse issue body for selector and comments
-        id: parse
+      - name: Check for open approved issues
+        id: find
         uses: actions/github-script@v7
         with:
           script: |
-            const fs = require('fs');
-            const os = require('os');
-            const path = require('path');
-
-            const body = context.payload.issue.body || '';
-
-            function getSectionContent(headerName) {
-              const regex = new RegExp(`###\\s*${headerName}\\s*\\n+([\\s\\S]*?)(?=\\n+###|$)`, 'i');
-              const match = body.match(regex);
-              return match ? match[1].trim() : '';
-            }
-
-            const selector = getSectionContent('Session Selector');
-            const comments = getSectionContent('Correction Details');
-
-            if (!selector) {
-              core.setFailed('Could not parse Session Selector from issue body');
-              return;
-            }
-
-            // Validate selector format strictly: NUMBER:GROUP (e.g. 125:6LO) or YYYY-MM-DD:GROUP (e.g. 2026-07-08:CBOR)
-            const selectorRegex = /^(\d+|\d{4}-\d{2}-\d{2}):[A-Za-z0-9_-]+$/;
-            if (!selectorRegex.test(selector)) {
-              core.setFailed(`Invalid Session Selector format "${selector}". Expected NUMBER:GROUP or YYYY-MM-DD:GROUP`);
-              return;
-            }
-
-            if (!comments) {
-              core.setFailed('Could not parse Correction Details from issue body');
-              return;
-            }
-
-            // Automatically set issue title to [Amendment] <Session Selector>
-            const issueNumber = context.issue.number;
-            await github.rest.issues.update({
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: issueNumber,
-              title: `[Amendment] ${selector}`
+              state: 'open',
+              labels: 'approved',
+              sort: 'created',
+              direction: 'asc',
+              per_page: 100
             });
-
-            const runnerTemp = process.env.RUNNER_TEMP || os.tmpdir();
-            const tempDir = fs.mkdtempSync(path.join(runnerTemp, 'amend-comments-'));
-            const commentsPath = path.join(tempDir, 'comments.txt');
-            fs.writeFileSync(commentsPath, comments, 'utf-8');
-
-            core.setOutput('selector', selector);
-            core.setOutput('comments_path', commentsPath);
-            core.info(`Parsed selector: ${selector}`);
-            core.info(`Saved comments to: ${commentsPath}`);
-
-      - name: Post start comment on issue
-        uses: actions/github-script@v7
-        env:
-          SELECTOR: ${{ steps.parse.outputs.selector }}
-        with:
-          script: |
-            const selector = process.env.SELECTOR;
-            const issueNumber = context.issue.number;
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const commentBody = `⏳ **Amendment Workflow Started**\n\nProcessing amendments for session selector \`${selector}\`...\n\n[View Workflow Run Progress](${runUrl})`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              body: commentBody
-            });
+            const approvedIssues = issues.filter(i => !i.pull_request);
+            if (approvedIssues.length === 0) {
+              core.info('No open approved issues to process.');
+              core.setOutput('has_issues', 'false');
+              return;
+            }
+            core.info(`Found ${approvedIssues.length} open approved issue(s): ${approvedIssues.map(i => `#${i.number}`).join(', ')}`);
+            core.setOutput('has_issues', 'true');
 
       - name: Setup Node.js (lts)
+        if: steps.find.outputs.has_issues == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 'lts/*'
 
       - name: Update apt and install ffmpeg
+        if: steps.find.outputs.has_issues == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --fix-missing ffmpeg
 
       - name: Checkout ekr/auto-minutes into ./auto-minutes
+        if: steps.find.outputs.has_issues == 'true'
         uses: actions/checkout@v4
         with:
           repository: ekr/auto-minutes
@@ -116,11 +70,13 @@ jobs:
           fetch-depth: 0
 
       - name: Install npm dependencies in auto-minutes
+        if: steps.find.outputs.has_issues == 'true'
         working-directory: auto-minutes
         run: |
           npm ci
 
       - name: Checkout ietf-minutes/ietf-minutes-data (cache branch) inside auto-minutes
+        if: steps.find.outputs.has_issues == 'true'
         uses: actions/checkout@v4
         with:
           repository: ietf-minutes/ietf-minutes-data
@@ -128,96 +84,322 @@ jobs:
           path: auto-minutes/cache
           fetch-depth: 0
 
-      - name: Amend requested session
-        working-directory: auto-minutes
+      - name: Process all open approved amendment issues
+        id: process
+        if: steps.find.outputs.has_issues == 'true'
+        uses: actions/github-script@v7
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
-          SELECTOR: ${{ steps.parse.outputs.selector }}
-          COMMENTS_PATH: ${{ steps.parse.outputs.comments_path }}
-        run: |
-          node src/index.js -v --amend "$SELECTOR" --comments "$COMMENTS_PATH" ${{ env.IGNORE_FAILURES_FLAG }}
-
-      - name: Commit new/changed .md files back to cache branch
-        working-directory: auto-minutes/cache
-        env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote set-url origin https://x-access-token:${GITHUB_TOKEN}@github.com/ietf-minutes/ietf-minutes-data.git
-          git add -A output transcripts || true
+        with:
+          script: |
+            const fs = require('fs');
+            const os = require('os');
+            const path = require('path');
+            const { spawnSync } = require('child_process');
 
-          if git diff --cached --quiet; then
-            echo "No markdown changes to commit"
-            exit 0
-          fi
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const autoMinutesDir = path.resolve('auto-minutes');
+            const cacheDir = path.join(autoMinutesDir, 'cache');
+            const runnerTemp = process.env.RUNNER_TEMP || os.tmpdir();
+            const extraFlags = (process.env.IGNORE_FAILURES_FLAG || '').trim().split(/\s+/).filter(Boolean);
 
-          COMMIT_MSG="auto-minutes: apply amendment from issue #${{ github.event.issue.number }} ($(date -u +'%Y-%m-%d %H:%M:%S UTC'))"
-          git commit -m "$COMMIT_MSG" || true
-          git push origin HEAD
+            // Validate selector format strictly: NUMBER:GROUP (e.g. 125:6LO) or YYYY-MM-DD:GROUP (e.g. 2026-07-08:CBOR)
+            const selectorRegex = /^(\d+|\d{4}-\d{2}-\d{2}):[A-Za-z0-9_-]+$/;
+
+            function getSectionContent(body, headerName) {
+              const regex = new RegExp(`###\\s*${headerName}\\s*\\n+([\\s\\S]*?)(?=\\n+###|$)`, 'i');
+              const match = (body || '').match(regex);
+              return match ? match[1].trim() : '';
+            }
+
+            function runCmd(cmd, args, cwd) {
+              const res = spawnSync(cmd, args, { cwd, stdio: 'inherit', env: process.env });
+              if (res.error) {
+                core.error(`Failed to execute ${cmd}: ${res.error.message}`);
+              }
+              return res;
+            }
+
+            function resetCacheToRemote() {
+              spawnSync('git', ['rebase', '--abort'], { cwd: cacheDir, stdio: 'ignore' });
+              runCmd('git', ['fetch', 'origin', 'cache'], cacheDir);
+              runCmd('git', ['reset', '--hard', 'origin/cache'], cacheDir);
+              const paths = ['output', 'transcripts'].filter(p => fs.existsSync(path.join(cacheDir, p)));
+              if (paths.length > 0) {
+                runCmd('git', ['clean', '-fd', '--', ...paths], cacheDir);
+              }
+            }
+
+            async function removeApprovedLabel(issueNumber) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  name: 'approved'
+                });
+              } catch (err) {
+                if (err.status !== 404) {
+                  core.warning(`Could not remove 'approved' label from issue #${issueNumber}: ${err.message}`);
+                }
+              }
+            }
+
+            async function markIssueFailed(issueNumber, selector, reason) {
+              core.error(`Issue #${issueNumber} (${selector}) failed: ${reason}`);
+              const commentBody = `❌ **Amendment Workflow Failed**\n\nThe amendment workflow encountered an error while processing session selector \`${selector}\`.\n\n**Reason:** ${reason}\n\nThe \`approved\` label has been removed; re-apply it once ready to retry.\n\n[View Workflow Error Logs](${runUrl})`;
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: commentBody
+              });
+              await removeApprovedLabel(issueNumber);
+            }
+
+            // Configure git in the cache checkout once before the loop
+            runCmd('git', ['config', 'user.name', 'github-actions[bot]'], cacheDir);
+            runCmd('git', ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'], cacheDir);
+            runCmd('git', ['remote', 'set-url', 'origin', `https://x-access-token:${process.env.GITHUB_TOKEN}@github.com/${owner}/${repo}.git`], cacheDir);
+
+            const attempted = new Set();
+            const succeeded = [];
+            const failed = [];
+
+            // Drain all open approved issues in a loop so that back-to-back approvals
+            // (or approvals added while an earlier issue is being processed) are never dropped.
+            while (true) {
+              const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+                owner,
+                repo,
+                state: 'open',
+                labels: 'approved',
+                sort: 'created',
+                direction: 'asc',
+                per_page: 100
+              });
+              const pending = openIssues.filter(i => !i.pull_request && !attempted.has(i.number));
+              if (pending.length === 0) {
+                break;
+              }
+
+              for (const issue of pending) {
+                attempted.add(issue.number);
+                core.startGroup(`Issue #${issue.number}: ${issue.title}`);
+                try {
+                  const selector = getSectionContent(issue.body, 'Session Selector');
+                  const comments = getSectionContent(issue.body, 'Correction Details');
+
+                  if (!selector) {
+                    const reason = 'Could not parse Session Selector from issue body';
+                    await markIssueFailed(issue.number, 'unknown', reason);
+                    failed.push({ number: issue.number, selector: 'unknown', reason });
+                    continue;
+                  }
+
+                  if (!selectorRegex.test(selector)) {
+                    const reason = `Invalid Session Selector format "${selector}". Expected NUMBER:GROUP or YYYY-MM-DD:GROUP`;
+                    await markIssueFailed(issue.number, selector, reason);
+                    failed.push({ number: issue.number, selector, reason });
+                    continue;
+                  }
+
+                  if (!comments) {
+                    const reason = 'Could not parse Correction Details from issue body';
+                    await markIssueFailed(issue.number, selector, reason);
+                    failed.push({ number: issue.number, selector, reason });
+                    continue;
+                  }
+
+                  const expectedTitle = `[Amendment] ${selector}`;
+                  if (issue.title !== expectedTitle) {
+                    await github.rest.issues.update({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      title: expectedTitle
+                    });
+                  }
+
+                  const startComment = `⏳ **Amendment Workflow Started**\n\nProcessing amendments for session selector \`${selector}\`...\n\n[View Workflow Run Progress](${runUrl})`;
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: startComment
+                  });
+
+                  const tempDir = fs.mkdtempSync(path.join(runnerTemp, `amend-comments-${issue.number}-`));
+                  const commentsPath = path.join(tempDir, 'comments.txt');
+                  fs.writeFileSync(commentsPath, comments, 'utf-8');
+                  core.info(`Parsed selector: ${selector}`);
+                  core.info(`Saved comments to: ${commentsPath}`);
+
+                  const amendResult = runCmd(
+                    'node',
+                    ['src/index.js', '-v', '--amend', selector, '--comments', commentsPath, ...extraFlags],
+                    autoMinutesDir
+                  );
+                  if (amendResult.status !== 0) {
+                    resetCacheToRemote();
+                    const reason = `auto-minutes --amend exited with code ${amendResult.status ?? 'null'}`;
+                    await markIssueFailed(issue.number, selector, reason);
+                    failed.push({ number: issue.number, selector, reason });
+                    continue;
+                  }
+
+                  const trackedPaths = ['output', 'transcripts'].filter(p => fs.existsSync(path.join(cacheDir, p)));
+                  if (trackedPaths.length > 0) {
+                    runCmd('git', ['add', '-A', '--', ...trackedPaths], cacheDir);
+                  }
+
+                  const diffCheck = spawnSync('git', ['diff', '--cached', '--quiet'], { cwd: cacheDir });
+                  if (diffCheck.status === 0) {
+                    core.info(`No markdown changes to commit for issue #${issue.number}`);
+                  } else {
+                    const utcNow = new Date().toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+                    const commitMsg = `auto-minutes: apply amendment from issue #${issue.number} (${utcNow})`;
+                    const commitRes = runCmd('git', ['commit', '-m', commitMsg], cacheDir);
+                    if (commitRes.status !== 0) {
+                      resetCacheToRemote();
+                      const reason = `git commit failed with code ${commitRes.status ?? 'null'}`;
+                      await markIssueFailed(issue.number, selector, reason);
+                      failed.push({ number: issue.number, selector, reason });
+                      continue;
+                    }
+
+                    let pushed = false;
+                    let pushError = '';
+                    for (let attempt = 1; attempt <= 3; attempt++) {
+                      const pullRes = runCmd('git', ['pull', '--rebase', 'origin', 'cache'], cacheDir);
+                      if (pullRes.status !== 0) {
+                        pushError = `git pull --rebase origin cache failed with code ${pullRes.status ?? 'null'}`;
+                        break;
+                      }
+                      const pushRes = runCmd('git', ['push', 'origin', 'HEAD:cache'], cacheDir);
+                      if (pushRes.status === 0) {
+                        pushed = true;
+                        break;
+                      }
+                      pushError = `git push origin HEAD:cache failed with code ${pushRes.status ?? 'null'}`;
+                      core.warning(`Push attempt ${attempt}/3 failed; retrying...`);
+                    }
+
+                    if (!pushed) {
+                      resetCacheToRemote();
+                      await markIssueFailed(issue.number, selector, pushError);
+                      failed.push({ number: issue.number, selector, reason: pushError });
+                      continue;
+                    }
+                  }
+
+                  succeeded.push({ number: issue.number, selector });
+                } finally {
+                  core.endGroup();
+                }
+              }
+            }
+
+            core.setOutput('has_succeeded', succeeded.length > 0 ? 'true' : 'false');
+            core.setOutput('has_failed', failed.length > 0 ? 'true' : 'false');
+            core.setOutput('succeeded_json', JSON.stringify(succeeded));
+            core.setOutput('failed_json', JSON.stringify(failed));
+            core.info(`Finished processing issues: ${succeeded.length} succeeded, ${failed.length} failed.`);
 
       - name: Generate the MD files
+        if: steps.find.outputs.has_issues == 'true' && steps.process.outputs.has_succeeded == 'true'
         working-directory: auto-minutes
         run: |
           node src/index.js -v --output
 
       - name: Build the site
+        if: steps.find.outputs.has_issues == 'true' && steps.process.outputs.has_succeeded == 'true'
         working-directory: auto-minutes
         run: |
           node src/index.js -v --build
 
       - name: Setup Pages
+        if: steps.find.outputs.has_issues == 'true' && steps.process.outputs.has_succeeded == 'true'
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
+        if: steps.find.outputs.has_issues == 'true' && steps.process.outputs.has_succeeded == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: 'auto-minutes/_site'
 
       - name: Deploy to GitHub Pages
         id: deployment
+        if: steps.find.outputs.has_issues == 'true' && steps.process.outputs.has_succeeded == 'true'
         uses: actions/deploy-pages@v4
 
-      - name: Post success comment on issue and close issue
-        if: success()
+      - name: Post success comments and close amended issues
+        if: success() && steps.process.outputs.has_succeeded == 'true'
         uses: actions/github-script@v7
         env:
-          SELECTOR: ${{ steps.parse.outputs.selector }}
+          SUCCEEDED_JSON: ${{ steps.process.outputs.succeeded_json }}
         with:
           script: |
-            const selector = process.env.SELECTOR;
-            const issueNumber = context.issue.number;
+            const succeeded = JSON.parse(process.env.SUCCEEDED_JSON || '[]');
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const commentBody = `✅ **Minutes Amended & Published**\n\nThe requested amendments for session selector \`${selector}\` have been processed, committed to the cache branch, and deployed to GitHub Pages.\n\n[View Workflow Run Details](${runUrl})`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              body: commentBody
-            });
-            await github.rest.issues.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              state: 'closed',
-              state_reason: 'completed'
-            });
+            for (const { number, selector } of succeeded) {
+              const commentBody = `✅ **Minutes Amended & Published**\n\nThe requested amendments for session selector \`${selector}\` have been processed, committed to the cache branch, and deployed to GitHub Pages.\n\n[View Workflow Run Details](${runUrl})`;
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: number,
+                body: commentBody
+              });
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: number,
+                state: 'closed',
+                state_reason: 'completed'
+              });
+            }
 
-      - name: Post failure comment on issue
-        if: failure()
+      - name: Post failure comments if build or deploy failed
+        if: failure() && steps.process.outputs.has_succeeded == 'true'
         uses: actions/github-script@v7
         env:
-          SELECTOR: ${{ steps.parse.outputs.selector }}
+          SUCCEEDED_JSON: ${{ steps.process.outputs.succeeded_json }}
         with:
           script: |
-            const selector = process.env.SELECTOR || 'unknown';
-            const issueNumber = context.issue.number;
+            const succeeded = JSON.parse(process.env.SUCCEEDED_JSON || '[]');
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const commentBody = `❌ **Amendment Workflow Failed**\n\nThe amendment workflow encountered an error while processing session selector \`${selector}\`.\n\n[View Workflow Error Logs](${runUrl})`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              body: commentBody
-            });
+            for (const { number, selector } of succeeded) {
+              const commentBody = `❌ **Amendment Workflow Failed**\n\nAmendments for session selector \`${selector}\` were applied, but building or deploying the site failed. The \`approved\` label has been removed.\n\n[View Workflow Error Logs](${runUrl})`;
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: number,
+                body: commentBody
+              });
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: number,
+                  name: 'approved'
+                });
+              } catch (err) {
+                if (err.status !== 404) {
+                  core.warning(`Could not remove 'approved' label from issue #${number}: ${err.message}`);
+                }
+              }
+            }
+
+      - name: Fail workflow if any issues failed
+        if: always() && steps.process.outputs.has_failed == 'true'
+        uses: actions/github-script@v7
+        env:
+          FAILED_JSON: ${{ steps.process.outputs.failed_json }}
+        with:
+          script: |
+            const failed = JSON.parse(process.env.FAILED_JSON || '[]');
+            core.setFailed(`Failed to process ${failed.length} amendment issue(s): ${failed.map(f => `#${f.number} (${f.selector})`).join(', ')}`);
